@@ -1,0 +1,19 @@
+{
+  "rules": {
+    "greenhouse": {
+      ".read": "auth != null",
+      "telemetry": {
+        ".write": false
+      },
+      "status": {
+        ".write": false
+      },
+      "commands": {
+        ".write": "auth != null"
+      },
+      "config": {
+        ".write": "auth != null"
+      }
+    }
+  }
+}
