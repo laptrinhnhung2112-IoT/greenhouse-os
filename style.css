@@ -916,7 +916,7 @@ th {
   border-radius: 12px;
   overflow: hidden;
   display: flex;
-  justify-content: center;
+  justify-content: center;  
   align-items: center;
 }
 
