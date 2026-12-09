@@ -1,195 +1,409 @@
 
-from flask import Flask, request, send_from_directory, jsonify, abort
+from flask import Flask, request, jsonify, send_from_directory
 from flask_cors import CORS
-from datetime import datetime
 from pathlib import Path
-import threading
+from datetime import datetime
+from threading import Lock
+from werkzeug.utils import secure_filename
+import os
+import time
+
+# =====================================================
+# CONFIGURATION
+# =====================================================
 
 app = Flask(__name__)
 
-# Cho phép GitHub Pages truy cập API camera
-CORS(app, resources={
-    r"/api/*": {
-        "origins": ["https://laptrinhnhung2112-iot.github.io"]
-    },
-    r"/latest.jpg": {
-        "origins": ["https://laptrinhnhung2112-iot.github.io"]
-    },
-    r"/camera-images/*": {
-        "origins": ["https://laptrinhnhung2112-iot.github.io"]
+# Giới hạn kích thước ảnh upload: 10 MB
+app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024
+
+
+# Cấu hình CORS cho GitHub Pages và ESP32-CAM
+CORS(
+    app,
+    resources={
+        r"^/api/.*": {
+            "origins": [
+                "https://laptrinhnhung2112-iot.github.io"
+            ]
+        },
+        r"^/latest\.jpg$": {
+            "origins": [
+                "https://laptrinhnhung2112-iot.github.io"
+            ]
+        },
+        r"^/images/.*": {
+            "origins": [
+                "https://laptrinhnhung2112-iot.github.io"
+            ]
+        },
+        r"^/upload$": {
+            "origins": "*"
+        }
     }
-})
-
-# Thư mục lưu ảnh trên máy tính
-SAVE_DIR = Path(r"D:\ESP32\Greenhouse\Camera")
-SAVE_DIR.mkdir(parents=True, exist_ok=True)
-# Thư mục chứa giao diện website
-WEB_DIR = Path(r"D:\ESP32\smart-greenhouse-iot-starter\smart-greenhouse-iot\web")
-
-# Kiểm tra thư mục website
-WEB_DIR.mkdir(parents=True, exist_ok=True)
-
-LATEST_IMAGE = SAVE_DIR / "latest.jpg"
-
-lock = threading.Lock()
-latest_time = None
+)
 
 
-# 1. ESP32-CAM gửi ảnh lên server - KHÔNG TOKEN
-@app.route("/upload", methods=["POST"])
-def upload_image():
-    global latest_time
+# Thư mục lưu ảnh trực tiếp trên laptop
+SAVE_DIR = Path(
+    r"D:\ESP32\Greenhouse\Camera"
+)
 
-    image_data = request.get_data()
+# Chu kỳ lưu ảnh: 5 phút
+SAVE_INTERVAL = 5 * 60
 
-    if not image_data:
-        return jsonify({"error": "Không nhận được dữ liệu ảnh"}), 400
+# Khóa tránh upload đồng thời
+upload_lock = Lock()
 
-    if not image_data.startswith(b"\xff\xd8"):
-        return jsonify({"error": "Ảnh không đúng định dạng JPEG"}), 400
+# Thời điểm lưu ảnh gần nhất
+last_saved_time = 0
 
-    now = datetime.now()
-
-    filename = now.strftime("greenhouse_%Y%m%d_%H%M%S_%f.jpg")
-    image_path = SAVE_DIR / filename
-
-    try:
-        with lock:
-            image_path.write_bytes(image_data)
-            LATEST_IMAGE.write_bytes(image_data)
-            latest_time = now.isoformat(timespec="seconds")
-
-        print(f"[SUCCESS] Saved: {filename}")
-
-        return jsonify({
-            "status": "success",
-            "filename": filename,
-            "time": latest_time
-        }), 200
-
-    except Exception as e:
-        print("[ERROR]", e)
-        return jsonify({"error": str(e)}), 500
+# Tạo thư mục nếu chưa tồn tại
+SAVE_DIR.mkdir(
+    parents=True,
+    exist_ok=True
+)
 
 
-# 2. API lấy lịch sử ảnh
-@app.route("/api/images", methods=["GET"])
-def get_camera_images():
+# =====================================================
+# IMAGE MANAGEMENT
+# =====================================================
 
-    extensions = {".jpg", ".jpeg", ".png", ".webp"}
+def get_all_images():
+    """
+    Lấy danh sách ảnh trong ổ cứng laptop.
+    Ảnh mới nhất đứng đầu.
+    """
 
-    images = [
-        f for f in SAVE_DIR.iterdir()
-        if f.is_file()
-        and f.suffix.lower() in extensions
-        and f.name.lower() != "latest.jpg"
-    ]
+    images = []
 
-    images.sort(
-        key=lambda f: f.stat().st_mtime,
+    if not SAVE_DIR.exists():
+        return images
+
+    files = list(SAVE_DIR.glob("*.jpg"))
+
+    files.sort(
+        key=lambda file: file.stat().st_mtime,
         reverse=True
     )
 
-    result = []
+    for file in files:
 
-    for file in images:
-        result.append({
-            "filename": file.name,
-            "url": f"/camera-images/{file.name}",
-            "time": datetime.fromtimestamp(
-                file.stat().st_mtime
-            ).isoformat(timespec="seconds")
+        timestamp = file.stat().st_mtime
+
+        images.append({
+    "filename": file.name,
+    "url": f"/images/{file.name}",
+    "time": datetime.fromtimestamp(
+        timestamp
+    ).isoformat(),
+    "timestamp": timestamp
+})
+
+    return images
+
+
+def get_latest_image():
+    """
+    Lấy ảnh mới nhất trên laptop.
+    """
+
+    images = get_all_images()
+
+    if not images:
+        return None
+
+    return images[0]
+
+
+# =====================================================
+# INITIALIZE
+# =====================================================
+
+def initialize_last_saved_time():
+    """
+    Đọc ảnh cũ để tránh lưu liên tục
+    sau khi khởi động lại Flask.
+    """
+
+    global last_saved_time
+
+    images = get_all_images()
+
+    if images:
+        last_saved_time = images[0]["timestamp"]
+
+    else:
+        last_saved_time = 0
+
+
+# =====================================================
+# UPLOAD IMAGE FROM ESP32-CAM
+# =====================================================
+
+@app.route("/upload", methods=["POST"])
+def upload_image():
+
+    global last_saved_time
+
+    with upload_lock:
+
+        now = time.time()
+
+        # ---------------------------------------------
+        # CHECK SAVE INTERVAL
+        # ---------------------------------------------
+
+        remaining = SAVE_INTERVAL - (
+            now - last_saved_time
+        )
+
+        if remaining > 0:
+
+            return jsonify({
+                "success": False,
+                "message": "Chưa đến thời gian lưu ảnh tiếp theo.",
+                "retry_after": int(remaining)
+            }), 429
+
+        # ---------------------------------------------
+        # RECEIVE JPEG
+        # ---------------------------------------------
+
+        if "image" in request.files:
+
+            image_data = request.files["image"].read()
+
+        else:
+
+            image_data = request.get_data()
+
+        if not image_data:
+
+            return jsonify({
+                "success": False,
+                "message": "Không nhận được dữ liệu ảnh."
+            }), 400
+
+        # Kiểm tra JPEG
+        if not image_data.startswith(b"\xff\xd8"):
+
+            return jsonify({
+                "success": False,
+                "message": "Dữ liệu gửi lên không phải JPEG."
+            }), 400
+
+        if not image_data.endswith(b"\xff\xd9"):
+
+            return jsonify({
+                "success": False,
+                "message": "Ảnh JPEG chưa hoàn chỉnh."
+            }), 400
+
+        # ---------------------------------------------
+        # CREATE FILENAME
+        # ---------------------------------------------
+
+        now_local = datetime.now()
+
+        filename = (
+            "camera_"
+            + now_local.strftime("%Y%m%d_%H%M%S")
+            + ".jpg"
+        )
+
+        local_path = SAVE_DIR / secure_filename(filename)
+
+        # ---------------------------------------------
+        # SAVE IMAGE TO LAPTOP
+        # ---------------------------------------------
+
+        temporary_path = local_path.with_suffix(".tmp")
+
+        try:
+
+            with open(temporary_path, "wb") as file:
+
+                file.write(image_data)
+
+            # Đổi tên sau khi ghi hoàn tất
+            temporary_path.replace(local_path)
+
+        except Exception:
+
+            if temporary_path.exists():
+                temporary_path.unlink()
+
+            raise
+
+        # Chỉ cập nhật thời gian sau khi lưu thành công
+        last_saved_time = now
+
+        print("====================================")
+        print("CAMERA IMAGE SAVED")
+        print("Filename:", filename)
+        print("Path:", local_path)
+        print("Size:", len(image_data), "bytes")
+        print("====================================")
+
+        return jsonify({
+            "success": True,
+            "message": "Lưu ảnh thành công trên laptop.",
+            "filename": filename,
+            "size": len(image_data),
+            "saved_at": now_local.isoformat(),
+            "next_save_after": SAVE_INTERVAL
+        }), 200
+
+
+# =====================================================
+# CAMERA STATUS
+# =====================================================
+
+@app.route("/api/status", methods=["GET"])
+def camera_status():
+
+    latest = get_latest_image()
+
+    if not latest:
+
+        return jsonify({
+            "success": True,
+            "image_available": False,
+            "last_updated": None,
+            "message": "Chưa có ảnh camera."
         })
 
-    response = jsonify(result)
-    response.headers["Cache-Control"] = "no-store"
-    return response
-
-
-# 3. Lấy ảnh lịch sử
-@app.route("/camera-images/<path:filename>")
-def get_camera_image(filename):
-
-    response = send_from_directory(
-        str(SAVE_DIR),
-        filename
-    )
-
-    response.headers["Cache-Control"] = "no-store"
-    return response
-
-
-# 4. Lấy ảnh mới nhất
-@app.route("/latest.jpg")
-def latest_camera():
-
-    if not LATEST_IMAGE.exists():
-        abort(404, description="Chưa có ảnh camera")
-
-    response = send_from_directory(
-        str(SAVE_DIR),
-        "latest.jpg",
-        mimetype="image/jpeg"
-    )
-
-    response.headers["Cache-Control"] = (
-        "no-store, no-cache, must-revalidate, max-age=0"
-    )
-
-    return response
-
-
-# 5. Kiểm tra trạng thái camera
-@app.route("/api/status")
-def status():
-
-    last_updated = latest_time
-
-    if last_updated is None and LATEST_IMAGE.exists():
-        last_updated = datetime.fromtimestamp(
-            LATEST_IMAGE.stat().st_mtime
-        ).isoformat(timespec="seconds")
-
     return jsonify({
-        "image_available": LATEST_IMAGE.exists(),
-        "last_updated": last_updated
+        "success": True,
+        "image_available": True,
+        "last_updated": latest["time"],
+        "filename": latest["filename"],
+        "total_images": len(get_all_images())
     })
 
-# 6. Trang chủ website
-@app.route("/")
+
+# =====================================================
+# CAMERA IMAGE HISTORY
+# =====================================================
+
+@app.route("/api/images", methods=["GET"])
+def camera_history():
+
+    images = get_all_images()
+
+    return jsonify(images)
+
+
+# =====================================================
+# LATEST IMAGE
+# =====================================================
+
+@app.route("/latest.jpg", methods=["GET"])
+def latest_image():
+
+    latest = get_latest_image()
+
+    if not latest:
+
+        return jsonify({
+            "success": False,
+            "message": "Chưa có ảnh camera."
+        }), 404
+
+    response = send_from_directory(
+        SAVE_DIR,
+        latest["filename"],
+        mimetype="image/jpeg",
+        conditional=True
+    )
+
+    # Không cache ảnh mới nhất
+    response.headers["Cache-Control"] = "no-store, no-cache, must-revalidate"
+
+    return response
+
+
+# =====================================================
+# ACCESS IMAGE HISTORY
+# =====================================================
+
+@app.route("/images/<path:filename>", methods=["GET"])
+def get_camera_image(filename):
+
+    # Chỉ cho phép tên file JPEG
+    if (
+        Path(filename).name != filename
+        or not filename.lower().endswith(".jpg")
+    ):
+
+        return jsonify({
+            "success": False,
+            "message": "Tên file không hợp lệ."
+        }), 400
+
+    response = send_from_directory(
+        SAVE_DIR,
+        filename,
+        mimetype="image/jpeg",
+        conditional=True
+    )
+
+    response.headers["Cache-Control"] = "public, max-age=3600"
+
+    return response
+# =====================================================
+# HOME
+# =====================================================
+
+@app.route("/", methods=["GET"])
 def home():
-    return send_from_directory(
-        str(WEB_DIR),
-        "index.html"
-    )
+
+    return jsonify({
+        "server": "VERDANT CAMERA SERVER",
+        "status": "running",
+        "storage": "LOCAL LAPTOP",
+        "save_directory": str(SAVE_DIR),
+        "upload_interval": "5 minutes",
+        "firebase_storage": False,
+        "github_image_sync": False
+    })
 
 
-# 7. Phục vụ CSS, JS và Firebase config
-@app.route("/<path:filename>")
-def frontend_files(filename):
+# =====================================================
+# ERROR HANDLING
+# =====================================================
 
-    allowed_files = {
-        "style.css",
-        "app.js",
-        "firebase-config.js"
-    }
+@app.errorhandler(413)
+def file_too_large(error):
 
-    if filename not in allowed_files:
-        abort(404)
+    return jsonify({
+        "success": False,
+        "message": "Ảnh vượt quá giới hạn 10 MB."
+    }), 413
 
-    return send_from_directory(
-        str(WEB_DIR),
-        filename
-    )
 
+# =====================================================
+# START SERVER
+# =====================================================
 
 if __name__ == "__main__":
 
-    print("================================")
+    print("====================================")
     print(" VERDANT CAMERA SERVER STARTED")
-    print("================================")
-    print("Image folder:", SAVE_DIR)
-    print("Latest image:", LATEST_IMAGE)
+    print("====================================")
+
+    print("Local images:", SAVE_DIR)
+    print("Image interval:", SAVE_INTERVAL, "seconds")
+
+    print("Firebase Storage: DISABLED")
+    print("GitHub image sync: DISABLED")
+
+    initialize_last_saved_time()
+
+    print("Last saved time:", last_saved_time)
+
+    print("Flask address: http://0.0.0.0:5000")
 
     app.run(
         host="0.0.0.0",
