@@ -19,7 +19,7 @@ import {
 
 // THAY bằng hostname HTTPS cố định của Cloudflare Tunnel, không có dấu / cuối.
 // Ví dụ: https://camera.tenmiencuaban.com
-const CAMERA_API = "http://192.168.1.137:5000";
+const CAMERA_API = "https://desktop-671tav6.taildf92c2.ts.net";
 
 const firebaseApp = initializeApp(firebaseConfig);
 const auth = getAuth(firebaseApp);
