@@ -13,6 +13,7 @@ import {
   ref,
   onValue,
   set,
+  update,
   query,
   limitToLast,
 } from "https://www.gstatic.com/firebasejs/11.10.0/firebase-database.js";
@@ -187,12 +188,17 @@ function renderActuators(data) {
 async function sendCommand(patch) {
   try {
     const user = auth.currentUser;
-    if (!user) throw new Error("Chưa đăng nhập");
-    await set(ref(db, "greenhouse/commands"), {
+
+    if (!user) {
+      throw new Error("Chưa đăng nhập");
+    }
+
+    await update(ref(db, "greenhouse/commands"), {
       ...patch,
       updatedAt: Date.now(),
       updatedBy: user.uid,
     });
+
     toast("Đã gửi lệnh đến nhà kính");
   } catch (error) {
     toast("Gửi lệnh thất bại: " + error.message);
@@ -282,110 +288,183 @@ function renderChart() {
     },
   });
 }
-
+let cameraHistoryRefreshAt = 0;
 // CAMERA: ảnh mới nhất
+
 async function refreshLatestCamera() {
-  const image = $("latestCamera");
-  const status = $("cameraStatus");
-  const updated = $("cameraUpdated");
-  const liveStatus = $("cameraLiveStatus");
-  if (!image || !status || !updated || !liveStatus) return;
+  const image = document.getElementById("latestCamera");
+  const status = document.getElementById("cameraStatus");
+  const updated = document.getElementById("cameraUpdated");
+  const liveStatus = document.getElementById("cameraLiveStatus");
 
-  if (CAMERA_API.includes("YOUR-CAMERA-HOSTNAME")) {
-    status.textContent = "Chưa cấu hình CAMERA_API trong app.js";
-    liveStatus.textContent = "NOT CONFIGURED";
-    return;
-  }
-
-  status.textContent = "Đang kiểm tra server...";
-  liveStatus.textContent = "CONNECTING";
+  if (!image) return;
 
   try {
+    if (status) status.textContent = "Đang tải ảnh...";
+    if (liveStatus) liveStatus.textContent = "CONNECTING";
+
     const response = await fetch(`${CAMERA_API}/api/status`, {
       cache: "no-store",
     });
-    if (!response.ok) throw new Error(`Server trả về HTTP ${response.status}`);
-    const data = await response.json();
-    if (!data.image_available) throw new Error("Server chưa có ảnh camera");
 
-    const imageUrl = `${CAMERA_API}/latest.jpg?t=${Date.now()}`;
-    await preloadImage(imageUrl);
-    image.src = imageUrl;
-    status.textContent = "Đã kết nối - Có ảnh mới nhất";
-    liveStatus.textContent = "LIVE";
-    updated.textContent = data.last_updated
-      ? new Date(data.last_updated).toLocaleString("vi-VN")
-      : "Chưa xác định";
+    if (!response.ok) {
+      throw new Error(`HTTP ${response.status}`);
+    }
+
+    const data = await response.json();
+
+    if (!data.image_available) {
+      throw new Error("Chưa có ảnh camera");
+    }
+
+    // Gán trực tiếp ảnh, không preload bằng Image()
+    image.onerror = () => {
+      if (status) status.textContent = "Không tải được ảnh camera";
+      if (liveStatus) liveStatus.textContent = "OFFLINE";
+    };
+
+    image.onload = () => {
+      if (status) status.textContent = "Đã kết nối - Có ảnh mới nhất";
+      if (liveStatus) liveStatus.textContent = "LIVE";
+    };
+
+    image.src = `${CAMERA_API}/latest.jpg?t=${Date.now()}`;
+
+    if (updated) {
+      updated.textContent = data.last_updated
+        ? new Date(data.last_updated).toLocaleString("vi-VN")
+        : "Đang cập nhật";
+    }
   } catch (error) {
-    console.error("Camera latest error:", error);
-    status.textContent = error.message;
-    liveStatus.textContent = "OFFLINE";
+    console.error("Camera error:", error);
+
+    if (status) status.textContent = error.message;
+    if (liveStatus) liveStatus.textContent = "OFFLINE";
   }
 }
 
 function preloadImage(url) {
   return new Promise((resolve, reject) => {
     const testImage = new Image();
-    testImage.onload = resolve;
-    testImage.onerror = () => reject(new Error("Không tải được ảnh JPEG"));
+
+    testImage.onload = () => resolve();
+
+    testImage.onerror = () => {
+      reject(new Error("Không tải được ảnh JPEG từ camera server"));
+    };
+
     testImage.src = url;
   });
 }
 
-// CAMERA: toàn bộ lịch sử ảnh do Flask trả về
+// =====================================================
+// CAMERA: LỊCH SỬ ẢNH
+// =====================================================
+
 async function loadCameraHistory() {
   const grid = $("cameraGrid");
+
   if (!grid) return;
 
-  if (CAMERA_API.includes("YOUR-CAMERA-HOSTNAME")) {
-    grid.textContent = "Chưa cấu hình CAMERA_API trong app.js";
-    return;
-  }
-
-  grid.innerHTML =
-    '<div class="camera-empty"><p>Đang tải lịch sử hình ảnh...</p></div>';
+  grid.innerHTML = `
+    <div class="camera-empty">
+      <p>Đang tải lịch sử hình ảnh...</p>
+    </div>
+  `;
 
   try {
     const response = await fetch(`${CAMERA_API}/api/images`, {
+      method: "GET",
       cache: "no-store",
     });
-    if (!response.ok) throw new Error(`Server trả về HTTP ${response.status}`);
+
+    if (!response.ok) {
+      throw new Error(`Server HTTP ${response.status}`);
+    }
+
     const images = await response.json();
 
-    if (!Array.isArray(images) || images.length === 0) {
-      grid.innerHTML =
-        '<div class="camera-empty"><p>Chưa có ảnh trong thư mục Camera.</p></div>';
+    if (!Array.isArray(images)) {
+      throw new Error("Dữ liệu lịch sử ảnh không hợp lệ");
+    }
+
+    if (images.length === 0) {
+      grid.innerHTML = `
+        <div class="camera-empty">
+          <p>Chưa có ảnh trong thư mục Camera.</p>
+        </div>
+      `;
       return;
     }
 
-    // Tạo node bằng DOM, không ghép tên file từ server vào HTML.
     grid.replaceChildren();
+
     images.forEach((item) => {
       const card = document.createElement("article");
       card.className = "camera-card";
 
       const picture = document.createElement("img");
+
       picture.loading = "lazy";
       picture.alt = "Greenhouse camera";
-      picture.src = `${CAMERA_API}${item.url}?t=${Date.now()}`;
+      picture.style.width = "100%";
+      picture.style.height = "auto";
+      picture.style.display = "block";
+      picture.style.objectFit = "contain";
+
+      picture.src = new URL(item.url, CAMERA_API).href + `?t=${Date.now()}`;
+
+      // Đường dẫn ảnh được Flask trả về:
+      // /images/ten_file.jpg
+
+      const imageUrl = new URL(item.url, CAMERA_API);
+
+      if (
+        imageUrl.origin !== new URL(CAMERA_API).origin ||
+        !imageUrl.pathname.startsWith("/images/")
+      ) {
+        return;
+      }
+
+      imageUrl.searchParams.set("t", Date.now());
+
+      picture.src = imageUrl.href;
+
       picture.onerror = () => {
         picture.alt = "Không tải được ảnh";
       };
 
       const time = document.createElement("div");
+
       time.textContent = item.time
         ? new Date(item.time).toLocaleString("vi-VN")
         : "Không rõ thời gian";
 
       const filename = document.createElement("div");
+
       filename.textContent = item.filename || "Ảnh camera";
 
       card.append(picture, time, filename);
+
       grid.append(card);
     });
+
+    if (!grid.children.length) {
+      grid.textContent = "Không tìm thấy ảnh hợp lệ.";
+    }
   } catch (error) {
     console.error("Camera history error:", error);
-    grid.innerHTML = `<div class="camera-empty"><p>Không tải được lịch sử ảnh.</p><p>${escapeHtml(error.message)}</p></div>`;
+
+    grid.innerHTML = "";
+
+    const message = document.createElement("p");
+    message.textContent = "Không tải được lịch sử ảnh: " + error.message;
+
+    const container = document.createElement("div");
+    container.className = "camera-empty";
+    container.append(message);
+
+    grid.append(container);
   }
 }
 
@@ -405,18 +484,38 @@ function escapeHtml(value) {
 
 function startCameraAutoRefresh() {
   stopCameraAutoRefresh();
+
+  cameraHistoryRefreshAt = Date.now();
+
+  // Tải ngay khi mở mục Camera
   refreshLatestCamera();
   loadCameraHistory();
+
+  // Kiểm tra ảnh mới nhất mỗi 30 giây
   cameraRefreshTimer = setInterval(() => {
-    if ($("camera")?.classList.contains("active")) {
-      refreshLatestCamera();
-      // Lịch sử không cần tải lại liên tục mỗi 10 giây.
+    if (!$("camera")?.classList.contains("active")) {
+      return;
     }
-  }, 10000);
+
+    refreshLatestCamera();
+
+    // Tải lại lịch sử mỗi 60 giây
+    if (Date.now() - cameraHistoryRefreshAt >= 60000) {
+      cameraHistoryRefreshAt = Date.now();
+      loadCameraHistory();
+    }
+  }, 30000);
 }
 
+// =====================================================
+// DỪNG TỰ ĐỘNG CẬP NHẬT
+// =====================================================
+
 function stopCameraAutoRefresh() {
-  if (cameraRefreshTimer) clearInterval(cameraRefreshTimer);
+  if (cameraRefreshTimer) {
+    clearInterval(cameraRefreshTimer);
+  }
+
   cameraRefreshTimer = null;
 }
 
